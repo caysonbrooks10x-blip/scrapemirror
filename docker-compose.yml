@@ -1,0 +1,141 @@
+version: "3.9"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: scrapemirror
+      POSTGRES_PASSWORD: scrapemirror
+      POSTGRES_DB: scrapemirror
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U scrapemirror"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  browserless:
+    image: browserless/chrome:latest
+    ports:
+      - "3000:3000"
+    environment:
+      MAX_CONCURRENT_SESSIONS: 10
+      MAX_QUEUE_LENGTH: 20
+      CONNECTION_TIMEOUT: 60000
+      PREBOOT_CHROME: "true"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:3000/pressure || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  scraping_api:
+    build:
+      context: .
+      dockerfile: services/scraping_api/Dockerfile
+    ports:
+      - "8001:8001"
+    environment:
+      DATABASE_URL: postgresql+asyncpg://scrapemirror:scrapemirror@postgres:5432/scrapemirror
+      DATABASE_SYNC_URL: postgresql+psycopg2://scrapemirror:scrapemirror@postgres:5432/scrapemirror
+      REDIS_URL: redis://redis:6379/0
+      BROWSERLESS_URL: ws://browserless:3000
+      SECRET_KEY: ${SECRET_KEY:-changeme-in-production-32-chars-min}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      browserless:
+        condition: service_healthy
+    volumes:
+      - artifacts_data:/app/artifacts
+
+  crawler_api:
+    build:
+      context: .
+      dockerfile: services/crawler_api/Dockerfile
+    ports:
+      - "8002:8002"
+    environment:
+      DATABASE_URL: postgresql+asyncpg://scrapemirror:scrapemirror@postgres:5432/scrapemirror
+      DATABASE_SYNC_URL: postgresql+psycopg2://scrapemirror:scrapemirror@postgres:5432/scrapemirror
+      REDIS_URL: redis://redis:6379/0
+      BROWSERLESS_URL: ws://browserless:3000
+      SECRET_KEY: ${SECRET_KEY:-changeme-in-production-32-chars-min}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      browserless:
+        condition: service_healthy
+    volumes:
+      - artifacts_data:/app/artifacts
+
+  monitor_api:
+    build:
+      context: .
+      dockerfile: services/monitor_api/Dockerfile
+    ports:
+      - "8003:8003"
+    environment:
+      DATABASE_URL: postgresql+asyncpg://scrapemirror:scrapemirror@postgres:5432/scrapemirror
+      DATABASE_SYNC_URL: postgresql+psycopg2://scrapemirror:scrapemirror@postgres:5432/scrapemirror
+      REDIS_URL: redis://redis:6379/0
+      BROWSERLESS_URL: ws://browserless:3000
+      SECRET_KEY: ${SECRET_KEY:-changeme-in-production-32-chars-min}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      browserless:
+        condition: service_healthy
+    volumes:
+      - artifacts_data:/app/artifacts
+
+  arq_worker:
+    build:
+      context: .
+      dockerfile: services/scraping_api/Dockerfile
+    command: arq scrapemirror_core.core.queue.worker.WorkerSettings
+    environment:
+      DATABASE_URL: postgresql+asyncpg://scrapemirror:scrapemirror@postgres:5432/scrapemirror
+      DATABASE_SYNC_URL: postgresql+psycopg2://scrapemirror:scrapemirror@postgres:5432/scrapemirror
+      REDIS_URL: redis://redis:6379/0
+      BROWSERLESS_URL: ws://browserless:3000
+      SECRET_KEY: ${SECRET_KEY:-changeme-in-production-32-chars-min}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      browserless:
+        condition: service_healthy
+    volumes:
+      - artifacts_data:/app/artifacts
+
+volumes:
+  postgres_data:
+  redis_data:
+  artifacts_data:

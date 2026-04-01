@@ -1,0 +1,176 @@
+# ScrapeMirror — .cursorrules
+
+## Project
+
+ScrapeMirror: private self-hosted web scraping platform.
+Shared core engine (`scrapemirror_core` Python package) + three FastAPI services + Next.js frontend.
+
+---
+
+## Python Rules
+
+### Async
+
+- All I/O must be async. No blocking calls in async functions.
+- Use `anyio.to_thread.run_sync()` for unavoidable blocking operations.
+- Always use `asyncio.gather()` or `anyio.create_task_group()` for concurrent operations.
+- Never `time.sleep()` — always `await asyncio.sleep()`.
+
+### SQLAlchemy 2.0
+
+- Use `AsyncSession` and `async_sessionmaker` — never `Session` or `sessionmaker`.
+- Use `select()`, `insert()`, `update()`, `delete()` — never `session.query()`.
+- Always `await session.commit()` explicitly — never rely on autocommit.
+- Use `await session.refresh(obj)` after insert to get DB-generated fields.
+- APScheduler SQLAlchemyJobStore uses a SEPARATE sync psycopg2 engine — never asyncpg.
+
+### FastAPI
+
+- Use `Annotated[X, Depends(Y)]` for dependency injection.
+- Return Pydantic response models — never raw dicts from endpoints.
+- Use `HTTPException` with appropriate status codes — never generic 500 for expected errors.
+- Lifespan context manager for startup/shutdown — never `@app.on_event`.
+- Background tasks via ARQ — never `BackgroundTasks` for long-running jobs.
+
+### Pydantic v2
+
+- Use `model_validator(mode="after")` and `field_validator` — never v1 `@validator`.
+- Use `model_config = ConfigDict(...)` — never `class Config`.
+- Use `model_dump()` — never `.dict()`.
+- Use `model_validate()` — never `parse_obj()`.
+
+### Logging
+
+- Always use `structlog.get_logger()` — never `logging.getLogger()` or `print()`.
+- Bind context: `log = logger.bind(job_id=job_id, url=url)`.
+- Log at correct levels: DEBUG (trace), INFO (milestones), WARNING (recoverable), ERROR (failures).
+
+### Security
+
+- API keys: `sm_live_<secrets.token_urlsafe(24)>`. Store SHA-256 hash only. Never log full key.
+- Always use `hmac.compare_digest()` for key comparison — never `==`.
+- Webhook signatures: `X-ScrapeMirror-Signature: sha256=<hmac-sha256>`.
+- Never accept unsanitized URLs in browser automation without validation.
+
+### File Structure
+
+```
+packages/scrapemirror_core/core/
+  queue/        → ARQ worker, task definitions, priority routing
+  fetcher/      → HTTPFetcher, token bucket rate limiter
+  browser/      → BrowserWorkerPool, CDP via Browserless
+  extraction/   → Parsel (CSS/XPath), Trafilatura (readable), LLM (opt-in)
+  session/      → CookieJar, session persistence
+  scheduler/    → APScheduler AsyncIOScheduler + psycopg2 job store
+  storage/      → SQLAlchemy models, async session factory
+  auth/         → API key generation, hashing, rate limiting
+  events/       → WebhookEmitter, HMAC signing, delivery retry
+  observability/→ structlog config, metrics
+```
+
+---
+
+## Browser Automation Rules
+
+- ALWAYS connect to Browserless: `await playwright.chromium.connect(ws_endpoint)`
+- NEVER call `playwright.chromium.launch()` in service code
+- Browserless CDP WebSocket: `ws://localhost:3000` (or env `BROWSERLESS_URL`)
+- Reuse browser contexts per (project_id, domain) — never create new context per request
+- Semaphore limits concurrent browser pages — default max 10
+- Always set `page.set_default_timeout(30_000)` and `page.set_default_navigation_timeout(30_000)`
+- Close pages in `finally` block — never leak page handles
+- Screenshots: PNG, store to disk, reference by path in DB — never store raw bytes in DB
+
+---
+
+## Crawling Rules
+
+- URL normalization: strip fragments, normalize trailing slashes, lowercase scheme+host
+- Respect `robots.txt` by default — honor `Crawl-delay` header
+- Rate limiting: token bucket per domain in Redis via Lua script — atomic, not per-process
+- `max_depth` and `max_pages` are hard limits — always enforce, never silently skip
+- URL frontier deduplication via Redis SET — not in-memory, survives worker restarts
+- Retry on 429, 5xx — exponential backoff with jitter, max 3 retries default
+
+---
+
+## Extraction Rules
+
+- Default pipeline: Parsel (CSS/XPath) → Trafilatura (readable text) → markdown via markdownify
+- LLM extraction: only when `extraction_method == "llm"` — never default
+- Structured extraction: validate output against user-provided JSON schema
+- Store raw HTML, extracted markdown, and structured data separately
+- Never mutate raw HTML — always store original
+
+---
+
+## Change Detection Rules
+
+- Three modes only: `exact`, `content_hash`, `numeric_threshold`
+- `exact`: byte-for-byte comparison of extracted text
+- `content_hash`: SHA-256 of normalized content (strip whitespace, normalize URLs)
+- `numeric_threshold`: extract number, compare against previous + threshold %
+- Store previous snapshot hash — not full content — unless diff preview is needed
+- diff2html format for frontend change previews
+
+---
+
+## Queue Rules
+
+- Three ARQ queues: `queue:high`, `queue:normal`, `queue:low`
+- High: immediate API-triggered scrapes
+- Normal: browser-rendered jobs, crawl workers
+- Low: scheduled monitor runs, background exports
+- Always pass `job_id` as ARQ job metadata — enables status tracking
+- Set `job_timeout` on all ARQ tasks — never infinite
+
+---
+
+## TypeScript / Next.js Rules
+
+- TypeScript strict mode — no `any`, no `@ts-ignore`
+- Next.js 14 App Router — Server Components by default
+- Add `"use client"` only when component needs: hooks, browser APIs, event handlers
+- Never fetch data in Client Components directly — use Server Components or TanStack Query
+- TanStack Query v5: `useQuery`, `useMutation`, `useInfiniteQuery`
+- react-hook-form + Zod for all forms — never uncontrolled inputs
+- Shadcn/ui components — check if component exists before creating custom
+- Tailwind CSS — no inline styles, no CSS modules unless Tailwind can't do it
+- No `useEffect` for data fetching — always TanStack Query
+- API calls: typed `fetch` wrapper with response schema validation via Zod
+
+---
+
+## Anti-Patterns — Never Do These
+
+```python
+# NEVER
+playwright.chromium.launch()          # use connect() to Browserless
+session.query(Model)                  # use select() with SQLAlchemy 2.0
+logging.getLogger(__name__)           # use structlog
+print(f"job done: {job_id}")          # use structlog
+asyncpg for APScheduler job store     # use psycopg2 sync engine
+full_key == stored_key                # use hmac.compare_digest()
+requests.get(url)                     # use httpx.AsyncClient
+background_tasks.add_task(long_job)   # use ARQ queue
+```
+
+```typescript
+// NEVER
+useEffect(() => { fetch(url) }, [])   // use TanStack Query
+(data as any).field                   // add proper types
+<div style={{ color: 'red' }}>        // use Tailwind className
+```
+
+---
+
+## Environment Variables
+
+```bash
+DATABASE_URL=postgresql+asyncpg://scrapemirror:password@localhost:5432/scrapemirror
+DATABASE_SYNC_URL=postgresql+psycopg2://scrapemirror:password@localhost:5432/scrapemirror
+REDIS_URL=redis://localhost:6379/0
+BROWSERLESS_URL=ws://localhost:3000
+SECRET_KEY=<32-char-random>
+LOG_LEVEL=INFO
+```

@@ -1,0 +1,43 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+
+# Environment
+.env
+.env.local
+*.env
+
+# Node
+node_modules/
+.next/
+out/
+
+# Artifacts
+artifacts/
+*.png
+*.csv
+*.json.gz
+
+# Docker
+*.log
+
+# IDE
+.idea/
+.vscode/
+*.swp
+
+# DB
+*.db
+*.sqlite3
+
+# APScheduler
+apscheduler_jobs
