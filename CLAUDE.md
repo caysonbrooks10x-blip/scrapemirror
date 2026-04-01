@@ -12,21 +12,40 @@ ScrapeMirror is a private self-hosted web scraping platform with a shared core e
 ## Quick Start
 
 ```bash
-# 1. Start infrastructure
+# 1. Start infrastructure (requires Docker Desktop)
 docker compose up -d postgres redis browserless
 
-# 2. Create and activate venv
+# 2. Create and activate venv (requires Python 3.12 via uv)
 python3.12 -m venv .venv && source .venv/bin/activate
 
-# 3. Install shared core
-pip install -e packages/scrapemirror_core[dev]
+# 3. Install dependencies
+make install
+# Or manually:
+#   uv pip install -e packages/scrapemirror_core[dev]
+#   uv pip install -e services/scraping_api
+#   uv pip install -e services/crawler_api
+#   uv pip install -e services/monitor_api
 
 # 4. Run Phase 0 validation (ALWAYS before service code)
-python scripts/test_scrape.py --url https://example.com
+make phase0
 
 # 5. Start a service
-cd services/scraping_api && uvicorn main:app --reload --port 8001
+make serve-scraping   # port 8001
+make serve-crawler    # port 8002
+make serve-monitor    # port 8003
+
+# 6. Start ARQ worker
+make worker
+
+# 7. Frontend
+cd frontend && npm install && npm run dev  # port 3001
 ```
+
+## Known Bugs Fixed (do not re-introduce)
+- `from slugify import slugify` — NOT `from python_slugify import slugify`
+- `Page.metadata` renamed to `Page.page_metadata` — `metadata` is reserved by SQLAlchemy
+- `reppy` removed — was uncompilable on macOS and unused in code
+- `@radix-ui/react-badge` removed — non-existent package
 
 ---
 
