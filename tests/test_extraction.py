@@ -30,7 +30,7 @@ def test_extract_links(engine):
     links = engine.extract_links(SAMPLE_HTML, base_url="https://example.com")
     assert "https://example.com/contact" in links
     # Anchor links should be excluded
-    assert not any("#anchor" in l for l in links)
+    assert not any("#anchor" in link for link in links)
 
 
 def test_extract_css(engine):

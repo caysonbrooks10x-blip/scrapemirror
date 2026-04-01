@@ -165,7 +165,7 @@ async def scrape_url(
         job.status = JobStatus.failed
         job.error = str(e)
         await db.commit()
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=str(e)) from e
 
 
 @router.post("/scrape/async", response_model=dict)
