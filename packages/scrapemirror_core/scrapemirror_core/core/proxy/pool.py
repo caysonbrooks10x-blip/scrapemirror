@@ -1,172 +1,163 @@
-"""Proxy pool with health tracking, weighted selection, and auto-rotation."""
+"""Proxy pool — internal pool with health tracking, weighted selection, and failover."""
 from __future__ import annotations
 
-import threading
+import asyncio
 import time
+import logging
 import random
-from typing import Optional
 from dataclasses import dataclass, field
 from enum import Enum
+from typing import Optional
+
+log = logging.getLogger(__name__)
 
 
 class ProxyProviderType(str, Enum):
-    SCRAPER_API = "scraper_api"
-    BRIGHT_DATA = "bright_data"
-    SMARTPROXY = "smartproxy"
-    OXYLABS = "oxylabs"
     STATIC = "static"
+    FREE_SCRAPED = "free_scraped"
+    RESIDENTIAL = "residential"
+    DATACENTER = "datacenter"
+
+
+@dataclass
+class ProxyHealth:
+    consecutive_failures: int = 0
+    consecutive_successes: int = 0
+    total_successes: int = 0
+    total_failures: int = 0
+    avg_latency_ms: float = 0.0
+    last_success: Optional[float] = None
+    last_failure: Optional[float] = None
+
+    @property
+    def is_healthy(self) -> bool:
+        return self.consecutive_failures < 3
+
+    @property
+    def health_score(self) -> float:
+        """0.0 (dead) to 1.0 (perfect)."""
+        if self.consecutive_failures >= 3:
+            return 0.0
+        total = self.total_successes + self.total_failures
+        if total == 0:
+            return 0.5  # Unknown = neutral
+        success_rate = self.total_successes / total
+        latency_score = max(0, 1.0 - (self.avg_latency_ms / 10000))  # Penalty if >10s
+        return (success_rate * 0.7) + (latency_score * 0.3)
 
 
 @dataclass
 class ProxyConfig:
     url: str
     provider: ProxyProviderType = ProxyProviderType.STATIC
-    country: Optional[str] = None
-    city: Optional[str] = None
-    isp: Optional[str] = None
-    asn: Optional[str] = None
-    session_sticky: bool = False
-    premium: bool = False
     weight: float = 1.0
-    tags: dict[str, str] = field(default_factory=dict)
-
-
-@dataclass
-class ProxyStats:
-    url: str
-    successes: int = 0
-    failures: int = 0
-    last_success: Optional[float] = None
-    last_failure: Optional[float] = None
-    last_attempt: Optional[float] = None
-    avg_latency_ms: float = 0.0
-    consecutive_failures: int = 0
-    is_healthy: bool = True
-    cooldown_until: Optional[float] = None
-
-    @property
-    def success_rate(self) -> float:
-        total = self.successes + self.failures
-        return self.successes / total if total > 0 else 0.0
-
-    @property
-    def is_in_cooldown(self) -> bool:
-        if self.cooldown_until is None:
-            return False
-        return time.time() < self.cooldown_until
+    country: Optional[str] = None
+    tags: list[str] = field(default_factory=list)
+    max_requests_per_minute: Optional[int] = None
 
 
 class ProxyPool:
     """
-    Thread-safe proxy pool with health tracking, weighted random selection,
-    cooldown on failure, and geo-targeting.
+    Internal proxy pool with health tracking and weighted random selection.
+    Tracks success/failure per proxy and adjusts selection probability.
     """
 
-    DEFAULT_CONSECUTIVE_FAILURE_THRESHOLD = 3
-    DEFAULT_COOLDOWN_SECONDS = 60
-
-    def __init__(
-        self,
-        failure_threshold: int = DEFAULT_CONSECUTIVE_FAILURE_THRESHOLD,
-        cooldown_seconds: int = DEFAULT_COOLDOWN_SECONDS,
-    ):
+    def __init__(self):
         self._proxies: dict[str, ProxyConfig] = {}
-        self._stats: dict[str, ProxyStats] = {}
-        self._lock = threading.RLock()
-        self._failure_threshold = failure_threshold
-        self._cooldown_seconds = cooldown_seconds
-        self._last_latencies: dict[str, list[float]] = {}
-        self._latency_window = 20
+        self._health: dict[str, ProxyHealth] = {}
+        self._lock = asyncio.Lock()
+        self._last_selected: dict[str, float] = {}
 
     def add(self, config: ProxyConfig) -> None:
-        with self._lock:
-            self._proxies[config.url] = config
-            self._stats[config.url] = ProxyStats(url=config.url)
-            self._last_latencies[config.url] = []
+        """Add a proxy to the pool."""
+        if config.url in self._proxies:
+            return
+        self._proxies[config.url] = config
+        self._health[config.url] = ProxyHealth()
 
-    def remove(self, url: str) -> None:
-        with self._lock:
-            self._proxies.pop(url, None)
-            self._stats.pop(url, None)
-            self._last_latencies.pop(url, None)
+    def remove(self, url: str) -> bool:
+        """Remove a proxy from the pool."""
+        return bool(self._proxies.pop(url, None))
 
-    def get(self, country: Optional[str] = None) -> Optional[ProxyConfig]:
-        """Get a healthy proxy, optionally matching geo parameters."""
-        with self._lock:
-            candidates = []
-            for url, cfg in self._proxies.items():
-                stats = self._stats[url]
-                if not stats.is_healthy or stats.is_in_cooldown:
-                    continue
-                if country and cfg.country and cfg.country.lower() != country.lower():
-                    continue
-                candidates.append((cfg, stats))
+    def get(
+        self,
+        country: Optional[str] = None,
+        provider: Optional[ProxyProviderType] = None,
+    ) -> Optional[ProxyConfig]:
+        """
+        Get a healthy proxy using weighted random selection.
+        Optionally filter by country or provider.
+        """
+        candidates = [
+            (url, cfg) for url, cfg in self._proxies.items()
+            if self._health[url].is_healthy
+            and (country is None or cfg.country == country)
+            and (provider is None or cfg.provider == provider)
+        ]
+        if not candidates:
+            # Fallback: any healthy proxy
+            candidates = [
+                (url, cfg) for url, cfg in self._proxies.items()
+                if self._health[url].is_healthy
+            ]
 
-            if not candidates:
-                for url, cfg in self._proxies.items():
-                    stats = self._stats[url]
-                    if not stats.is_in_cooldown:
-                        candidates.append((cfg, stats))
-                if not candidates:
-                    return None
+        if not candidates:
+            return None
 
-            weights = [s.success_rate * c.weight if s.successes > 0 else c.weight * 0.01
-                       for c, s in candidates]
-            total_weight = sum(weights)
-            if total_weight == 0:
-                return random.choice(candidates)[0]
-            probs = [w / total_weight for w in weights]
-            chosen = random.choices(candidates, weights=probs, k=1)[0]
-            return chosen[0]
+        # Weighted random selection
+        total_weight = sum(cfg.weight * self._health[url].health_score for _, cfg in candidates)
+        if total_weight <= 0:
+            return random.choice([cfg for _, cfg in candidates])
+
+        r = random.uniform(0, total_weight)
+        cum = 0.0
+        for url, cfg in candidates:
+            score = cfg.weight * self._health[url].health_score
+            cum += score
+            if r <= cum:
+                self._last_selected[url] = time.time()
+                return cfg
+
+        self._last_selected[candidates[-1][0]] = time.time()
+        return candidates[-1][1]
 
     def record_success(self, url: str, latency_ms: Optional[float] = None) -> None:
-        with self._lock:
-            if url not in self._stats:
-                return
-            stats = self._stats[url]
-            stats.successes += 1
-            stats.last_success = time.time()
-            stats.last_attempt = time.time()
-            stats.consecutive_failures = 0
-            stats.is_healthy = True
-            if latency_ms is not None:
-                latencies = self._last_latencies.setdefault(url, [])
-                latencies.append(latency_ms)
-                if len(latencies) > self._latency_window:
-                    latencies.pop(0)
-                stats.avg_latency_ms = sum(latencies) / len(latencies)
+        """Record a successful request through a proxy."""
+        if url not in self._health:
+            return
+        h = self._health[url]
+        h.consecutive_successes += 1
+        h.consecutive_failures = 0
+        h.total_successes += 1
+        h.last_success = time.time()
+        if latency_ms is not None:
+            n = h.total_successes
+            h.avg_latency_ms = (h.avg_latency_ms * (n - 1) + latency_ms) / n
+        elif h.avg_latency_ms == 0:
+            h.avg_latency_ms = 200.0
 
-    def record_failure(self, url: str, error_type: str = "generic") -> None:
-        with self._lock:
-            if url not in self._stats:
-                return
-            stats = self._stats[url]
-            stats.failures += 1
-            stats.last_failure = time.time()
-            stats.last_attempt = time.time()
-            stats.consecutive_failures += 1
+    def record_failure(self, url: str) -> None:
+        """Record a failed request through a proxy."""
+        if url not in self._health:
+            return
+        h = self._health[url]
+        h.consecutive_failures += 1
+        h.consecutive_successes = 0
+        h.total_failures += 1
+        h.last_failure = time.time()
+        if h.consecutive_failures >= 3:
+            log.warning(f"proxy_pool: {url} marked unhealthy after {h.consecutive_failures} failures")
 
-            if stats.consecutive_failures >= self._failure_threshold:
-                stats.is_healthy = False
-                stats.cooldown_until = time.time() + self._cooldown_seconds
-
-    def reset_health(self, url: Optional[str] = None) -> None:
-        with self._lock:
-            if url:
-                if url in self._stats:
-                    self._stats[url].is_healthy = True
-                    self._stats[url].consecutive_failures = 0
-                    self._stats[url].cooldown_until = None
-            else:
-                for stats in self._stats.values():
-                    stats.is_healthy = True
-                    stats.consecutive_failures = 0
-                    stats.cooldown_until = None
-
-    def get_stats(self) -> dict[str, ProxyStats]:
-        with self._lock:
-            return dict(self._stats)
+    def get_stats(self) -> dict:
+        """Return pool statistics."""
+        healthy = sum(1 for h in self._health.values() if h.is_healthy)
+        return {
+            "total": len(self._proxies),
+            "healthy": healthy,
+            "unhealthy": len(self._proxies) - healthy,
+            "total_successes": sum(h.total_successes for h in self._health.values()),
+            "total_failures": sum(h.total_failures for h in self._health.values()),
+        }
 
     def __len__(self) -> int:
-        with self._lock:
-            return len(self._proxies)
+        return len(self._proxies)
